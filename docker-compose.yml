@@ -1,8 +1,8 @@
 # Демонстрационная платформа: поставщик удостоверений (Keycloak) и точка принятия
-# решений (OPA). Стенд играет роль платформы разработки и знает о сервисе Pier только
+# решений (OPA), приёмник событий. Стенд играет роль платформы разработки и знает о сервисе Pier только
 # через контракт: токен, запрос решения, события.
 #
-#   docker compose up -d                 платформа: Keycloak и OPA
+#   docker compose up -d                 платформа: Keycloak, OPA, приёмник событий
 #   docker compose --profile pier up -d  платформа и сервис Pier, собранный из ../pier
 name: pier-stand
 
@@ -20,6 +20,10 @@ x-pier: &pier
     PIER_AUTHZ__MODE: pdp
     # Модель прав выбирается адресом правила: model_a или model_b.
     PIER_AUTHZ__PDP_URL: http://opa:8181/v0/data/pier/${PIER_MODEL:-model_a}/evaluation
+    # События уходят приёмнику платформы с подписью общим секретом.
+    PIER_EVENTS__WEBHOOK_URL: http://events:8090/events
+    PIER_EVENTS__WEBHOOK_SECRET: &webhook-secret whsec_cGllci1zdGFuZC13ZWJob29rLXNlY3JldC0wMDAx
+    PIER_EVENTS__DELIVER_INTERVAL_SECONDS: "2"
 
 services:
   keycloak:
@@ -57,6 +61,23 @@ services:
       - "8181:8181"
     volumes:
       - ./policies:/policies:ro
+
+  events:
+    # Приёмник событий платформы: проверяет подпись, запоминает принятое.
+    image: python:3.13-alpine
+    command: ["python", "/app/receiver.py"]
+    environment:
+      WEBHOOK_SECRET: *webhook-secret
+      PYTHONUNBUFFERED: "1"
+    ports:
+      - "8090:8090"
+    volumes:
+      - ./events/receiver.py:/app/receiver.py:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8090/healthz')"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
   # --- Сервис Pier (профиль pier) ---
 

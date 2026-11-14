@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  policies:
+    name: Политики
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: open-policy-agent/setup-opa@v2
+        with:
+          version: 1.4.2
+      - name: Формат
+        run: opa fmt --fail --diff policies
+      - name: Проверки
+        run: opa test policies -v
+
+  platform:
+    name: Keycloak и OPA
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Запуск платформы
+        run: docker compose up -d --wait --wait-timeout 240
+      - name: Токен, ключи, решения
+        run: uv run scripts/check.py
+      - name: Журналы при ошибке
+        if: failure()
+        run: docker compose logs --tail 200

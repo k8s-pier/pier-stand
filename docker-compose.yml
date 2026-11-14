@@ -1,0 +1,122 @@
+# Демонстрационная платформа: поставщик удостоверений (Keycloak) и точка принятия
+# решений (OPA). Стенд играет роль платформы разработки и знает о сервисе Pier только
+# через контракт: токен, запрос решения, события.
+#
+#   docker compose up -d                 платформа: Keycloak и OPA
+#   docker compose --profile pier up -d  платформа и сервис Pier, собранный из ../pier
+name: pier-stand
+
+x-pier: &pier
+  build: ${PIER_SRC:-../pier}
+  profiles: ["pier"]
+  environment:
+    PIER_DATABASE_URL: postgresql+psycopg://pier:pier@postgres:5432/pier
+    PIER_BROKER_URL: redis://redis:6379/0
+    # Издатель в токене это адрес Keycloak, каким его видит браузер и скрипты.
+    PIER_AUTH__ISSUER: http://localhost:8080/realms/demo
+    PIER_AUTH__AUDIENCE: pier
+    # Ключи сервис забирает по внутреннему адресу.
+    PIER_AUTH__JWKS_URL: http://keycloak:8080/realms/demo/protocol/openid-connect/certs
+    PIER_AUTHZ__MODE: pdp
+    # Модель прав выбирается адресом правила: model_a или model_b.
+    PIER_AUTHZ__PDP_URL: http://opa:8181/v0/data/pier/${PIER_MODEL:-model_a}/evaluation
+
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.2
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HEALTH_ENABLED: "true"
+      # Токены выдаются с издателем http://localhost:8080 независимо от того, по какому
+      # адресу пришёл запрос, иначе токен, полученный внутри сети compose, не пройдёт проверку.
+      KC_HOSTNAME: http://localhost:8080
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./keycloak/demo-realm.json:/opt/keycloak/data/import/demo-realm.json:ro
+    healthcheck:
+      # В образе нет curl: проверка готовности через встроенный bash.
+      test:
+        - CMD-SHELL
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 &&
+          printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          grep -q '"status": "UP"' <&3
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 20s
+
+  opa:
+    image: openpolicyagent/opa:1.4.2
+    command: ["run", "--server", "--addr", ":8181", "--log-level", "info", "--watch", "/policies"]
+    ports:
+      - "8181:8181"
+    volumes:
+      - ./policies:/policies:ro
+
+  # --- Сервис Pier (профиль pier) ---
+
+  postgres:
+    image: postgres:17-alpine
+    profiles: ["pier"]
+    environment:
+      POSTGRES_USER: pier
+      POSTGRES_PASSWORD: pier
+      POSTGRES_DB: pier
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pier -d pier"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    profiles: ["pier"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  pier-migrate:
+    <<: *pier
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  pier-api:
+    <<: *pier
+    command: ["uvicorn", "pier.api.main:create_app_from_env", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    depends_on:
+      pier-migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+
+  pier-worker:
+    <<: *pier
+    command: ["celery", "-A", "pier.worker.app", "worker", "--pool", "solo", "--loglevel", "info"]
+    depends_on:
+      pier-migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  pier-beat:
+    <<: *pier
+    command: ["celery", "-A", "pier.worker.app", "beat", "--loglevel", "info", "--schedule", "/tmp/celerybeat-schedule"]
+    depends_on:
+      pier-migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy

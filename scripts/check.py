@@ -2,7 +2,7 @@
 # requires-python = ">=3.12"
 # dependencies = ["httpx>=0.27", "pyjwt[crypto]>=2.10"]
 # ///
-"""Проверка стенда: токен, ключи, решения о правах и, по желанию, сервис Pier.
+"""Проверка стенда: токен, ключи, решения о правах, приёмник событий и, по желанию, сервис Pier.
 
     uv run scripts/check.py                    платформа: Keycloak и OPA
     uv run scripts/check.py --pier --model a   и сервис Pier с моделью прав А
@@ -16,6 +16,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import hmac
+import json
 import sys
 import time
 import uuid
@@ -27,6 +31,8 @@ import jwt
 KEYCLOAK = "http://localhost:8080"
 OPA = "http://localhost:8181"
 PIER = "http://localhost:8000"
+EVENTS = "http://localhost:8090"
+WEBHOOK_SECRET = "whsec_cGllci1zdGFuZC13ZWJob29rLXNlY3JldC0wMDAx"
 REALM = f"{KEYCLOAK}/realms/demo"
 TOKEN_URL = f"{REALM}/protocol/openid-connect/token"
 JWKS_URL = f"{REALM}/protocol/openid-connect/certs"
@@ -120,6 +126,55 @@ def check_decisions() -> None:
     check("пустой запрос: отказ", empty.json() == {"decision": False}, empty.text)
 
 
+def signed_event(event_type: str, *, sent_at: int | None = None) -> tuple[dict[str, str], bytes]:
+    """Событие в том виде, в каком его отправляет сервис: тело и заголовки с подписью."""
+    message_id = str(uuid.uuid4())
+    timestamp = str(sent_at if sent_at is not None else int(time.time()))
+    body = json.dumps(
+        {"id": message_id, "type": event_type, "tenant": "team-a", "data": {}},
+        separators=(",", ":"),
+    ).encode()
+    key = base64.b64decode(WEBHOOK_SECRET.removeprefix("whsec_"))
+    digest = hmac.new(key, f"{message_id}.{timestamp}.".encode() + body, hashlib.sha256).digest()
+    headers = {
+        "content-type": "application/json",
+        "webhook-id": message_id,
+        "webhook-timestamp": timestamp,
+        "webhook-signature": "v1," + base64.b64encode(digest).decode(),
+    }
+    return headers, body
+
+
+def received() -> dict[str, Any]:
+    data: dict[str, Any] = httpx.get(f"{EVENTS}/events").json()
+    return data
+
+
+def check_events() -> None:
+    print("Приёмник событий")
+    url = f"{EVENTS}/events"
+    headers, body = signed_event("stand.check")
+    check("событие с верной подписью принято", httpx.post(url, headers=headers, content=body).status_code == 200)
+    again = httpx.post(url, headers=headers, content=body)
+    check("повтор распознан по webhook-id", again.json().get("status") == "duplicate", again.text)
+    check("изменённое тело отклонено", httpx.post(url, headers=headers, content=body + b" ").status_code == 401)
+    check("событие без подписи отклонено", httpx.post(url, content=body).status_code == 401)
+    old_headers, old_body = signed_event("stand.check", sent_at=int(time.time()) - 3600)
+    check(
+        "событие часовой давности отклонено",
+        httpx.post(url, headers=old_headers, content=old_body).status_code == 401,
+    )
+
+
+def wait_for_event(event_type: str, cluster_id: str, seconds: int = 60) -> bool:
+    for _ in range(seconds):
+        for item in received()["items"]:
+            if item.get("type") == event_type and item.get("data", {}).get("cluster_id") == cluster_id:
+                return True
+        time.sleep(1)
+    return False
+
+
 def check_pier(model: str) -> None:
     print(f"Сервис Pier с моделью прав {model.upper()}")
 
@@ -179,6 +234,8 @@ def check_pier(model: str) -> None:
             break
         time.sleep(1)
     check("кластер дошёл до готовности", phase == "ready", phase)
+    cluster_id = str(cluster.get("id"))
+    check("платформа получила событие cluster.ready", wait_for_event("cluster.ready", cluster_id))
     check("чужая команда не видит кластер", carol.get(path).status_code == 403)
     check(
         "чужая команда не видит список",
@@ -186,7 +243,14 @@ def check_pier(model: str) -> None:
     )
     check("разработчик не может удалить кластер", alice.delete(path).status_code == 403)
     check("разработчик получает kubeconfig", alice.post(f"{path}/kubeconfig").status_code == 200)
+    # Приёмник один раз ответит ошибкой: сервис должен повторить доставку.
+    httpx.post(f"{EVENTS}/control", json={"fail": 1})
     check("руководитель удаляет кластер", bob.delete(path).status_code == 202)
+    check(
+        "событие cluster.deleted доставлено после сбоя приёмника",
+        wait_for_event("cluster.deleted", cluster_id, seconds=90),
+    )
+    check("сбой приёмника был", received()["stats"]["failed_on_purpose"] >= 1)
     audit = bob.get("/api/v1/tenants/team-a/audit").json().get("items", [])
     denied = [a for a in audit if a["decision"] == "deny"]
     check("отказы записаны в журнал", len(denied) >= 2, str(len(denied)))
@@ -200,6 +264,7 @@ def main() -> None:
 
     check_tokens()
     check_decisions()
+    check_events()
     if args.pier:
         check_pier(args.model)
 

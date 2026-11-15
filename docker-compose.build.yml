@@ -1,0 +1,17 @@
+# Сборка сервиса и интерфейса из исходников вместо готовых образов: для разработки и
+# пока образы не опубликованы.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml --profile pier up -d --build
+#
+# Пути к исходникам: PIER_SRC (по умолчанию ../pier) и PIER_UI_SRC (../pier-ui).
+
+x-pier-build: &pier-build
+  build: ${PIER_SRC:-../pier}
+
+services:
+  pier-migrate: *pier-build
+  pier-api: *pier-build
+  pier-worker: *pier-build
+  pier-beat: *pier-build
+  pier-ui:
+    build: ${PIER_UI_SRC:-../pier-ui}

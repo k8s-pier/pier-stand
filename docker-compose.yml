@@ -3,11 +3,14 @@
 # через контракт: токен, запрос решения, события.
 #
 #   docker compose up -d                 платформа: Keycloak, OPA, приёмник событий
-#   docker compose --profile pier up -d  платформа и сервис Pier, собранный из ../pier
+#   docker compose --profile pier up -d  платформа, сервис Pier и его интерфейс из образов
+#
+# Версии образов: PIER_VERSION и PIER_UI_VERSION. Сборка из исходников вместо образов:
+# docker-compose.build.yml.
 name: pier-stand
 
 x-pier: &pier
-  build: ${PIER_SRC:-../pier}
+  image: ghcr.io/k8s-pier/pier:${PIER_VERSION:-0.1.0}
   profiles: ["pier"]
   environment:
     PIER_DATABASE_URL: postgresql+psycopg://pier:pier@postgres:5432/pier
@@ -141,3 +144,17 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+
+  pier-ui:
+    # Веб-интерфейс. Адрес http://localhost:5173 записан у клиента pier-ui в Keycloak.
+    image: ghcr.io/k8s-pier/pier-ui:${PIER_UI_VERSION:-0.1.0}
+    profiles: ["pier"]
+    environment:
+      PIER_API_URL: http://pier-api:8000
+      # Адрес Keycloak, каким его видит браузер.
+      OIDC_AUTHORITY: http://localhost:8080/realms/demo
+      OIDC_CLIENT_ID: pier-ui
+    ports:
+      - "5173:8080"
+    depends_on:
+      - pier-api

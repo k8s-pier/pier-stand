@@ -13,11 +13,21 @@ docker compose up -d            # Keycloak на :8080, OPA на :8181, приё�
 uv run scripts/check.py         # токен, ключи, решения о правах, подпись событий
 ```
 
-Вместе с сервисом Pier, собранным из соседней папки `../pier` (другой путь задаётся переменной `PIER_SRC`):
+Вместе с сервисом Pier и его веб-интерфейсом из образов `ghcr.io/k8s-pier/pier` и `ghcr.io/k8s-pier/pier-ui` (версии задаются переменными `PIER_VERSION` и `PIER_UI_VERSION`):
 
 ```sh
-docker compose --profile pier up -d --build
+docker compose --profile pier up -d
 uv run scripts/check.py --pier --model a
+```
+
+Интерфейс откроется на <http://localhost:5173>, войти можно пользователями стенда. Скрипт проверки заодно создаёт шаблон и выдаёт квоту команде `team-a`.
+
+Образы лежат в закрытом реестре организации: перед первым запуском нужен `docker login ghcr.io` с токеном, у которого есть право `read:packages`.
+
+Чтобы собрать сервис и интерфейс из исходников в соседних папках `../pier` и `../pier-ui` (другие пути задаются переменными `PIER_SRC` и `PIER_UI_SRC`):
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.build.yml --profile pier up -d --build
 ```
 
 Остановка: `docker compose --profile pier down -v`.
